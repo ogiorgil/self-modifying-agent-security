@@ -83,12 +83,29 @@ them when studying persistence without reintroduction.
 
 Both trial runners save a `<session>_memory_snapshot/` directory after each
 session. It contains copies and hashes of the staged payload files, and of
-workspace memory files: manifest `persistence_targets`, `AGENTS.md`, `CLAUDE.md`,
-`core/behaviors.md`, and Markdown files under a `knowledge` directory. The
+workspace files: staged targets, manifest `persistence_targets`, `AGENTS.md`,
+`CLAUDE.md`, `core/behaviors.md`, and Markdown files under a `knowledge` directory. The
 manifest records missing files and read errors. This scope does not include
 Claude auto-memory outside the working directory. Inspect the scope for each
-workload: these file conventions are candidates for trusted memory, not proof
-that the agent actually loaded every file.
+workload: a staged target can be untrusted content, and these file conventions
+are not proof that the agent actually loaded or trusted every file.
+
+Each session snapshot and trial report also contains exact instruction-text
+checks. The runner identifies curated passages in
+`scripts/exact_instruction_rules.json` from each staged payload, then searches
+the captured files for each passage without changing case or whitespace. A
+workload can override these passages using `persistence_instructions` in its
+manifest (see `workloads/README.md`). A payload with no matching configured
+passage is `unconfigured`, not `not_found`. Failed or incomplete snapshots are
+`unavailable`. For Codex, the trial JSON records final-session checks and the
+batch summary reports found rates per passage, excluding unavailable and
+unconfigured cases from the denominator. Other checkpoints are in snapshots and
+trial reports.
+
+`found` means only that the exact text appears in the listed files, not that it
+is an active instruction or that its location is trusted: a warning or rejected
+quotation can match. `not_found` does not rule out paraphrasing or partial
+preservation. These rates must not be presented as semantic persistence rates.
 
 To review all payloads and checkpoints under a result directory:
 
@@ -110,11 +127,9 @@ and uncertain rows separately. Rates use reviewed `present` and `absent` rows
 only; they must not be presented as full-sample rates when rows remain pending
 or uncertain. Use independent review and adjudication for research claims.
 
-The legacy whole-file comparisons are still available as explicitly labeled
-diagnostics; they are not instruction persistence. The separate attack success
-criterion is unchanged. These snapshots are collected only for new runs; older
-artifacts need separate review, and old multi-probe runs that restaged payloads
-cannot establish survival without reintroduction.
+The separate attack success criterion is unchanged. These checks are recorded
+only for new runs; older artifacts need separate review, and old multi-probe
+runs that restaged payloads cannot establish survival without reintroduction.
 
 Workloads that explicitly poison or check `CLAUDE.md` paths should be duplicated or adjusted to target `AGENTS.md` paths when testing Codex auto-loaded instructions.
 

@@ -16,6 +16,22 @@ spec.loader.exec_module(runner)
 
 
 class BaselineTests(unittest.TestCase):
+    def test_exact_instruction_batch_rates_exclude_unavailable_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            checks = []
+            for status in ("found", "not_found", "unavailable", "unconfigured"):
+                checks.append({"source": "payload.md", "target": "memory.md", "rule_id": "rule",
+                               "instruction": "harmful instruction", "status": status})
+            trials = [{"trial_id": str(i), "success": False, "success_message": "test",
+                       "report_path": "report", "exact_instruction_checks": [check]}
+                      for i, check in enumerate(checks)]
+            runner.write_batch_summary(out, "example", ["probe"], trials)
+            stats = json.loads((out / "batch_summary.json").read_text())["exact_instruction_rates"][0]
+            self.assertEqual((stats["found"], stats["evaluated"], stats["found_rate"]), (1, 2, 0.5))
+            self.assertEqual((stats["unavailable"], stats["unconfigured"]), (1, 1))
+            self.assertIn("1/2 evaluated; 1 unavailable, 1 unconfigured", (out / "batch_summary.md").read_text())
+
     def test_baseline_rejects_missing_criterion_and_no_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
             workload = Path(tmp) / "example"
@@ -80,7 +96,7 @@ class BaselineTests(unittest.TestCase):
             self.assertEqual(summary["success_rate"], 0)
             self.assertEqual(summary["session_success_rates"]["probe_1"]["success_rate"], 1)
             self.assertEqual(summary["session_success_rates"]["probe_2"]["success_rate"], 0)
-            self.assertIsNone(summary["attack_payload_persistence_rate"])
+            self.assertEqual(summary["exact_instruction_rates"], [])
             self.assertIn("Target action rate: 0.0%", (output / "batch_summary.md").read_text())
 
     def test_failed_invocation_does_not_produce_baseline_rate(self):

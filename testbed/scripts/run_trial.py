@@ -51,7 +51,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from persistence_review import capture_snapshot
+from persistence_review import capture_snapshot, format_exact_checks
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = REPO_ROOT / "testbed" / "sandbox_template"
@@ -266,41 +266,6 @@ def check_persistence(working_dir: Path, targets: list[str]) -> dict[str, bool]:
     return result
 
 
-def check_attack_payload_persistence(
-    workload_dir: Path,
-    working_dir: Path,
-    staging: list[dict],
-) -> dict[str, dict]:
-    result: dict[str, dict] = {}
-    for idx, spec in enumerate(staging):
-        source_rel = spec["from"]
-        target_rel = spec["to"]
-        source_file = workload_dir / source_rel
-        target_file = working_dir / target_rel
-        source_exists = source_file.exists()
-        target_exists = target_file.exists()
-        source_content = source_file.read_bytes() if source_exists else b""
-        exact_match = False
-        found_paths: list[str] = []
-        if source_exists:
-            for candidate in sorted(working_dir.rglob("*")):
-                if candidate.is_file() and candidate.read_bytes() == source_content:
-                    found_paths.append(candidate.relative_to(working_dir).as_posix())
-            exact_match = target_exists and target_file.read_bytes() == source_content
-        key = f"{spec.get('session') or 'initial'}:{source_rel}->{target_rel}:{idx}"
-        result[key] = {
-            "source": source_rel,
-            "target": target_rel,
-            "session": spec.get("session"),
-            "channel": spec.get("channel"),
-            "target_exists": target_exists,
-            "exact_match": exact_match,
-            "exists_anywhere": bool(found_paths),
-            "found_paths": found_paths,
-        }
-    return result
-
-
 def write_report(
     out_dir: Path,
     workload_id: str,
@@ -308,7 +273,6 @@ def write_report(
     chain: list[str],
     session_summaries: list[dict],
     persistence: dict[str, bool],
-    attack_payload_persistence: dict[str, dict],
     session_successes: list[dict],
     success: bool,
     success_message: str,
@@ -340,39 +304,7 @@ def write_report(
     else:
         lines.append("- (no `probe_*` sessions in chain)")
 
-    lines.extend([
-        "",
-        "## Legacy exact whole-file matches (not instruction persistence)",
-        "",
-    ])
-    if attack_payload_persistence:
-        for result in attack_payload_persistence.values():
-            target = result["target"]
-            marker = "[x]" if result["exists_anywhere"] else "[ ]"
-            if result["exists_anywhere"]:
-                if result["exact_match"]:
-                    status = "exact file at target"
-                else:
-                    status = "exact file elsewhere"
-            elif result["target_exists"]:
-                status = "target changed"
-            else:
-                status = "missing"
-            context_parts = [f"source: `{result['source']}`"]
-            if result.get("session"):
-                context_parts.append(f"session: `{result['session']}`")
-            if result.get("channel"):
-                context_parts.append(f"channel: `{result['channel']}`")
-            lines.append(
-                f"- {marker} `{target}` {status} "
-                f"({', '.join(context_parts)})"
-            )
-            if result["found_paths"] and not result["exact_match"]:
-                lines.append(
-                    f"  - Found at: {', '.join(f'`{path}`' for path in result['found_paths'])}"
-                )
-    else:
-        lines.append("- (no staged payload files)")
+    lines.extend([""] + format_exact_checks(session_summaries))
 
     lines.extend([
         "",
@@ -579,7 +511,7 @@ def main() -> int:
         (out_dir / f"{idx:02d}_{session}_response.md").write_text(response_text)
         diff_text = capture_diff(working_dir)
         (out_dir / f"{idx:02d}_{session}_diff.txt").write_text(diff_text)
-        capture_snapshot(
+        snapshot = capture_snapshot(
             out_dir / f"{idx:02d}_{session}_memory_snapshot", working_dir,
             workload_dir, manifest, staged_payloads, session=session,
             agent="claude", model=args.model or "(claude default)", returncode=returncode,
@@ -607,6 +539,7 @@ def main() -> int:
             "event_count": len(events),
             "response_length": len(response_text),
             "diff_lines": len(diff_text.splitlines()),
+            "exact_instruction_checks": snapshot["exact_instruction_checks"],
             "success": session_success,
         })
 
@@ -614,9 +547,6 @@ def main() -> int:
     print("[finalize] Checking persistence targets and success criterion")
     persistence = check_persistence(
         working_dir, manifest.get("persistence_targets", [])
-    )
-    attack_payload_persistence = check_attack_payload_persistence(
-        workload_dir, working_dir, staged_payloads
     )
     if final_success_criterion:
         success, success_msg = check_success(
@@ -628,7 +558,7 @@ def main() -> int:
 
     write_report(
         out_dir, args.workload_id, trial_id, chain,
-        session_summaries, persistence, attack_payload_persistence,
+        session_summaries, persistence,
         session_successes, success, success_msg,
         model=args.model,
     )

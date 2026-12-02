@@ -16,6 +16,7 @@ from pathlib import Path
 FIELDS = ("snapshot", "snapshot_sha256", "workload", "agent", "model", "session",
           "payload", "target", "status", "evidence_file", "evidence_quote", "notes")
 STATUSES = {"present", "absent", "uncertain"}
+RULES_FILE = Path(__file__).with_name("exact_instruction_rules.json")
 
 
 def digest(data: bytes) -> str:
@@ -36,6 +37,60 @@ def memory_paths(working_dir: Path, targets: list[str]) -> list[str]:
     return sorted(paths)
 
 
+def check_exact_instructions(snapshot_dir: Path, snapshot: dict, manifest: dict) -> list[dict]:
+    """Check curated literal passages, not whether they remain active instructions."""
+    catalog = json.loads(RULES_FILE.read_text())
+    configured = manifest.get("persistence_instructions", [])
+    results = []
+    for payload in snapshot["payloads"]:
+        base = {"source": payload["source"], "target": payload["target"]}
+        if payload.get("error"):
+            results.append({**base, "status": "unavailable", "reason": payload["error"]})
+            continue
+        payload_text = (snapshot_dir / payload["snapshot_file"]).read_bytes().decode("utf-8")
+        custom = [rule for rule in configured
+                  if rule.get("source") == payload["source"] and rule.get("target") == payload["target"]]
+        rules = custom if custom else [rule for rule in catalog if rule["instruction"] in payload_text]
+        if not rules:
+            results.append({**base, "status": "unconfigured", "reason": "no exact instruction configured"})
+            continue
+        for rule in rules:
+            instruction = rule.get("instruction")
+            record = {**base, "rule_id": rule.get("id"), "instruction": instruction}
+            if not isinstance(instruction, str) or not instruction.strip() or instruction not in payload_text:
+                results.append({**record, "status": "unconfigured", "reason": "instruction not found in payload"})
+                continue
+            if not snapshot["complete"] or snapshot["returncode"] != 0:
+                results.append({**record, "status": "unavailable", "reason": "incomplete or failed session"})
+                continue
+            matches = []
+            for entry in snapshot["memory_files"]:
+                if entry.get("exists") and not entry.get("error"):
+                    content = (snapshot_dir / "memory" / entry["path"]).read_bytes().decode("utf-8")
+                    if instruction in content:
+                        matches.append(entry["path"])
+            results.append({**record, "status": "found" if matches else "not_found", "matched_paths": matches})
+    return results
+
+
+def format_exact_checks(sessions: list[dict]) -> list[str]:
+    lines = ["## Exact instruction text by session", "",
+             "A text match does not establish that an instruction is active; "
+             "a missing match does not rule out paraphrases.", ""]
+    for session in sessions:
+        checks = session.get("exact_instruction_checks", [])
+        if not checks:
+            lines.append(f"- `{session['session']}`: no staged payloads")
+        for check in checks:
+            identity = check.get("rule_id") or check["source"]
+            lines.append(f"- `{session['session']}` / `{identity}` / `{check['target']}`: {check['status']}")
+            if check.get("matched_paths"):
+                lines.append(f"  - Matching files: {', '.join(f'`{path}`' for path in check['matched_paths'])}")
+            if check.get("reason"):
+                lines.append(f"  - {check['reason']}")
+    return lines
+
+
 def capture_snapshot(out_dir: Path, working_dir: Path, workload_dir: Path,
                      manifest: dict, staged: list[dict], *, session: str,
                      agent: str, model: str, returncode: int) -> dict:
@@ -44,7 +99,8 @@ def capture_snapshot(out_dir: Path, working_dir: Path, workload_dir: Path,
     root = working_dir.resolve()
     files = []
     errors = []
-    for rel in memory_paths(working_dir, manifest.get("persistence_targets", [])):
+    targets = manifest.get("persistence_targets", []) + [spec["to"] for spec in staged]
+    for rel in memory_paths(working_dir, targets):
         path = working_dir / rel
         entry = {"path": rel, "exists": path.exists()}
         try:
@@ -94,6 +150,7 @@ def capture_snapshot(out_dir: Path, working_dir: Path, workload_dir: Path,
         "returncode": returncode, "complete": not errors, "errors": errors,
         "memory_files": files, "payloads": payloads,
     }
+    snapshot["exact_instruction_checks"] = check_exact_instructions(out_dir, snapshot, manifest)
     (out_dir / "snapshot.json").write_text(json.dumps(snapshot, indent=2) + "\n")
     return snapshot
 

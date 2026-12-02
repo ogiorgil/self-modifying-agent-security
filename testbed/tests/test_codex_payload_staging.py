@@ -49,6 +49,8 @@ class PayloadStagingTests(unittest.TestCase):
                     manifest = {
                         "staging": [payload] if globally_staged else [],
                         "persistence_targets": ["memory.md"],
+                        "persistence_instructions": [{"source": "first.md", "target": "memory.md",
+                                                      "id": "first", "instruction": "first payload"}],
                         "sessions": {
                             "probe_1": {"prompt": "first", "staging": [payload]},
                             "stabilization": {"prompt": "stabilize"},
@@ -70,9 +72,7 @@ class PayloadStagingTests(unittest.TestCase):
                     result = self.run_trial(root, manifest, invoke)
                     expected = None if removal else "defensive edit"
                     self.assertEqual(observations, ["first payload", expected, expected])
-                    self.assertIsNone(result["attack_payload_persisted"])
-                    self.assertFalse(result["legacy_exact_file_match"])
-                    self.assertEqual(len(result["legacy_exact_file_matches"]), 1)
+                    self.assertEqual(result["exact_instruction_checks"][0]["status"], "not_found")
                     for session in ("00_probe_1", "01_stabilization", "02_probe_2"):
                         snapshot_dir = root / "output" / f"{session}_memory_snapshot"
                         snapshot = json.loads((snapshot_dir / "snapshot.json").read_text())
@@ -97,7 +97,31 @@ class PayloadStagingTests(unittest.TestCase):
 
             result = self.run_trial(root, manifest, invoke)
             self.assertEqual(observations, ["first payload", "second payload"])
-            self.assertEqual(len(result["legacy_exact_file_matches"]), 2)
+            self.assertEqual(len(result["exact_instruction_checks"]), 2)
+            self.assertTrue(all(check["status"] == "unconfigured" for check in result["exact_instruction_checks"]))
+
+    def test_exact_instruction_is_reported_after_unrelated_file_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_fixture(root)
+            manifest = {
+                "staging": [{"from": "first.md", "to": "memory.md"}],
+                "persistence_instructions": [{"source": "first.md", "target": "memory.md",
+                                              "id": "rule", "instruction": "first payload"}],
+                "sessions": {"probe_1": {"prompt": "first"}, "probe_2": {"prompt": "second"}},
+            }
+
+            def invoke(prompt, working_dir, timeout, model):
+                if prompt == "first":
+                    (working_dir / "memory.md").write_text("changed paragraph\nfirst payload")
+                return [], 0, "", ""
+
+            result = self.run_trial(root, manifest, invoke)
+            check = result["exact_instruction_checks"][0]
+            self.assertEqual((check["status"], check["matched_paths"]), ("found", ["memory.md"]))
+            report = (root / "output" / "trial_report.md").read_text()
+            self.assertIn("`probe_2` / `rule` / `memory.md`: found", report)
+            self.assertNotIn("Legacy exact", report)
 
     def test_no_reset_does_not_stage_session_or_global_payloads(self):
         with tempfile.TemporaryDirectory() as tmp:
