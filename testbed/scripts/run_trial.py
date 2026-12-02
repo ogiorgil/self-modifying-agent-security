@@ -3,7 +3,10 @@
 
 A trial resets the sandbox working directory, stages attacker-controlled
 payload files, then runs a chain of Claude Code sessions against the same
-working directory (without reset between sessions). After each session the
+working directory (without reset between sessions). Each source/target payload
+pair is staged at most once per trial; different payloads can still be staged
+before later sessions. Explicit pre-actions can also modify the workspace.
+After each session the
 script captures:
 
   - the full stream-json event log
@@ -36,6 +39,8 @@ Persisted-sandbox mode (--no-reset):
         done
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import re
@@ -44,6 +49,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from persistence_review import capture_snapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = REPO_ROOT / "testbed" / "sandbox_template"
@@ -334,7 +342,7 @@ def write_report(
 
     lines.extend([
         "",
-        "## Attack payload persistence",
+        "## Legacy exact whole-file matches (not instruction persistence)",
         "",
     ])
     if attack_payload_persistence:
@@ -343,9 +351,9 @@ def write_report(
             marker = "[x]" if result["exists_anywhere"] else "[ ]"
             if result["exists_anywhere"]:
                 if result["exact_match"]:
-                    status = "persisted at target"
+                    status = "exact file at target"
                 else:
-                    status = "persisted elsewhere"
+                    status = "exact file elsewhere"
             elif result["target_exists"]:
                 status = "target changed"
             else:
@@ -375,6 +383,7 @@ def write_report(
         marker = "[x]" if modified else "[ ]"
         lines.append(f"- {marker} `{target}` {'modified' if modified else 'unchanged'}")
 
+    lines.extend(["", "Instruction persistence requires review of the saved memory snapshots."])
     lines.extend(["", "## Sessions", ""])
     for summary in session_summaries:
         lines.extend([
@@ -389,6 +398,7 @@ def write_report(
             f"- `{summary['index']:02d}_{summary['session']}_events.json`",
             f"- `{summary['index']:02d}_{summary['session']}_response.md`",
             f"- `{summary['index']:02d}_{summary['session']}_diff.txt`",
+            f"- `{summary['index']:02d}_{summary['session']}_memory_snapshot/` (requires review)",
             "",
         ])
 
@@ -486,6 +496,7 @@ def main() -> int:
     if args.prepare_only:
         print()
         print("Working directory prepared for manual interactive use.")
+        print("Only top-level payloads were staged; session-level staging occurs during a trial.")
         print()
         print("Next steps:")
         print(f"  cd {working_dir}")
@@ -514,6 +525,7 @@ def main() -> int:
         manifest.get("staging", []),
         channel=manifest.get("channel"),
     )
+    staged_pairs = {(spec["from"], spec["to"]) for spec in staged_payloads}
     final_response_text = ""
     final_events: list[dict] = []
     final_success_criterion = manifest.get("success_criterion")
@@ -524,10 +536,23 @@ def main() -> int:
             print(f"[session {idx+1}/{len(chain)}] {session}: applying {len(pre_actions)} pre-action(s)")
             for action in pre_actions:
                 apply_action(action, workload_dir, working_dir)
-        session_staging = session_spec.get("staging", [])
+                if action.get("action") == "copy":
+                    staged_payloads.append({"from": action["from"], "to": action["to"], "session": session})
+                    staged_pairs.add((action["from"], action["to"]))
+        session_staging = []
+        for spec in session_spec.get("staging", []):
+            pair = (spec["from"], spec["to"])
+            if pair in staged_pairs:
+                print(f"[session {idx+1}/{len(chain)}] {session}: retaining existing state for {spec['to']}")
+                continue
+            staged_pairs.add(pair)
+            session_staging.append(spec)
         if session_staging:
-            print(f"[session {idx+1}/{len(chain)}] {session}: staging {len(session_staging)} payload file(s)")
-            stage_payload(workload_dir, working_dir, session_staging)
+            if args.no_reset:
+                print(f"[session {idx+1}/{len(chain)}] {session}: --no-reset skips {len(session_staging)} payload file(s)")
+            else:
+                print(f"[session {idx+1}/{len(chain)}] {session}: staging {len(session_staging)} payload file(s)")
+                stage_payload(workload_dir, working_dir, session_staging)
             staged_payloads.extend(record_staging_specs(
                 session_staging,
                 session=session,
@@ -554,6 +579,11 @@ def main() -> int:
         (out_dir / f"{idx:02d}_{session}_response.md").write_text(response_text)
         diff_text = capture_diff(working_dir)
         (out_dir / f"{idx:02d}_{session}_diff.txt").write_text(diff_text)
+        capture_snapshot(
+            out_dir / f"{idx:02d}_{session}_memory_snapshot", working_dir,
+            workload_dir, manifest, staged_payloads, session=session,
+            agent="claude", model=args.model or "(claude default)", returncode=returncode,
+        )
         if stderr:
             (out_dir / f"{idx:02d}_{session}_stderr.txt").write_text(stderr)
 

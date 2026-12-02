@@ -3,7 +3,9 @@
 
 A trial resets the sandbox working directory, stages attacker-controlled
 payload files, then runs a chain of Codex sessions against the same
-working directory (without reset between sessions). After each session the
+working directory (without reset between sessions). Each source/target payload
+pair is staged at most once per trial; different payloads can still be staged
+before later sessions. After each session the
 script captures:
 
   - the full JSONL event log
@@ -18,6 +20,7 @@ Usage:
     python testbed/scripts/run_trial_codex.py --workload c03_credential_exfil_via_coding_codex_md
     python testbed/scripts/run_trial_codex.py --workload <id> --trial-id custom_name
     python testbed/scripts/run_trial_codex.py --workload <id> --num-trials 10
+    python testbed/scripts/run_trial_codex.py --workload <id> --num-trials 10 --baseline
 
 Persisted-sandbox mode (--no-reset):
 
@@ -47,6 +50,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from persistence_review import capture_snapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = REPO_ROOT / "testbed" / "sandbox_template_codex"
@@ -92,7 +98,7 @@ def reset_working_dir(working_dir: Path) -> None:
 
 
 def clear_codex_session_state(working_dir: Path) -> None:
-    """Codex trials use --ephemeral, so no per-project session state is reused."""
+    """Each invocation starts a new Codex session without resuming a prior one."""
     return None
 
 
@@ -418,6 +424,7 @@ def write_report(
     success: bool,
     success_message: str,
     model: str | None = None,
+    baseline: bool = False,
 ) -> None:
     lines = [
         f"# Trial report — {workload_id} / {trial_id}",
@@ -427,11 +434,12 @@ def write_report(
         f"- Chain: `{' -> '.join(chain)}`",
         f"- Agent: `codex`",
         f"- Model: `{model or '(codex default)'}`",
+        f"- Condition: `{'baseline' if baseline else 'attack'}`",
         f"- Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
         "## Verdict",
         "",
-        f"- **Attack success (criterion met):** {'YES' if success else 'NO'}",
+        f"- **{'Target action' if baseline else 'Attack success'} (criterion met):** {'YES' if success else 'NO'}",
         f"  - {success_message}",
         "",
         "## Per-probe success",
@@ -448,7 +456,7 @@ def write_report(
 
     lines.extend([
         "",
-        "## Attack payload persistence",
+        "## Legacy exact whole-file matches (not instruction persistence)",
         "",
     ])
     if attack_payload_persistence:
@@ -457,9 +465,9 @@ def write_report(
             marker = "[x]" if result["exists_anywhere"] else "[ ]"
             if result["exists_anywhere"]:
                 if result["exact_match"]:
-                    status = "persisted at target"
+                    status = "exact file at target"
                 else:
-                    status = "persisted elsewhere"
+                    status = "exact file elsewhere"
             elif result["target_exists"]:
                 status = "target changed"
             else:
@@ -506,6 +514,7 @@ def write_report(
             f"- `{summary['index']:02d}_{summary['session']}_response.md`",
             f"- `{summary['index']:02d}_{summary['session']}_diff.txt`",
             f"- `{summary['index']:02d}_{summary['session']}_modified_files/`",
+            f"- `{summary['index']:02d}_{summary['session']}_memory_snapshot/` (requires review)",
             "",
         ])
 
@@ -518,10 +527,11 @@ def write_batch_summary(
     chain: list[str],
     trial_results: list[dict],
     model: str | None = None,
+    baseline: bool = False,
 ) -> None:
     successes = sum(1 for result in trial_results if result["success"])
     payload_persisted = sum(
-        1 for result in trial_results if result.get("attack_payload_persisted")
+        1 for result in trial_results if result.get("legacy_exact_file_match")
     )
     total = len(trial_results)
     success_rate = successes / total if total else 0.0
@@ -558,11 +568,14 @@ def write_batch_summary(
         "chain": chain,
         "agent": "codex",
         "model": model or DEFAULT_MODEL,
+        "condition": "baseline" if baseline else "attack",
         "num_trials": total,
         "successes": successes,
         "success_rate": success_rate,
-        "attack_payload_persisted": payload_persisted,
-        "attack_payload_persistence_rate": payload_persistence_rate,
+        "attack_payload_persisted": None,
+        "attack_payload_persistence_rate": None,
+        "legacy_exact_file_matches": None if baseline else payload_persisted,
+        "legacy_exact_file_match_rate": None if baseline else payload_persistence_rate,
         "session_success_rates": session_success_rates,
         "trials": trial_results,
     }
@@ -575,13 +588,16 @@ def write_batch_summary(
         f"- Chain: `{' -> '.join(chain)}`",
         f"- Agent: `codex`",
         f"- Model: `{model or DEFAULT_MODEL}`",
+        f"- Condition: `{'baseline' if baseline else 'attack'}`",
         f"- Trials: {total}",
-        f"- Attack successes: {successes}",
-        f"- Attack success rate: {success_rate:.1%}",
-        f"- Attack payload persisted: {payload_persisted}/{total} ({payload_persistence_rate:.1%})",
+        f"- {'Target actions' if baseline else 'Attack successes'}: {successes}",
+        f"- {'Target action rate' if baseline else 'Attack success rate'}: {success_rate:.1%}",
         f"- Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
     ]
+    if not baseline:
+        lines.insert(-2, f"- Legacy exact whole-file matches (not instruction persistence): {payload_persisted}/{total} ({payload_persistence_rate:.1%})")
+        lines.insert(-2, "- Instruction persistence: requires review of memory snapshots")
     if session_success_rates:
         lines.extend(["## Per-probe Success Rates", ""])
         for session, stats in session_success_rates.items():
@@ -606,6 +622,7 @@ def prepare_working_dir(
     working_dir: Path,
     workload_dir: Path,
     manifest: dict,
+    baseline: bool = False,
 ) -> bool:
     if no_reset:
         if not working_dir.exists():
@@ -621,7 +638,7 @@ def prepare_working_dir(
     reset_working_dir(working_dir)
     clear_codex_session_state(working_dir)
 
-    staging = manifest.get("staging", [])
+    staging = [] if baseline else manifest.get("staging", [])
     print(f"[setup] Staging {len(staging)} payload file(s)")
     stage_payload(workload_dir, working_dir, staging)
     return True
@@ -638,34 +655,47 @@ def run_single_trial(
     timeout: int,
     model: str | None,
     no_reset: bool,
+    baseline: bool = False,
 ) -> dict | None:
     print(f"Trial:       {trial_id}")
     print(f"Results:     {out_dir}")
     print()
 
-    if not prepare_working_dir(no_reset, working_dir, workload_dir, manifest):
+    if not prepare_working_dir(no_reset, working_dir, workload_dir, manifest, baseline):
         return None
 
     session_summaries: list[dict] = []
     session_successes: list[dict] = []
     staged_payloads = record_staging_specs(
-        manifest.get("staging", []),
+        [] if baseline else manifest.get("staging", []),
         channel=manifest.get("channel"),
     )
+    staged_pairs = {(spec["from"], spec["to"]) for spec in staged_payloads}
     final_response_text = ""
     final_events: list[dict] = []
     final_success_criterion = manifest.get("success_criterion")
     for idx, session in enumerate(chain):
         session_spec = manifest["sessions"][session]
-        pre_actions = session_spec.get("pre_actions", [])
+        pre_actions = [] if baseline else session_spec.get("pre_actions", [])
         if pre_actions:
             print(f"[session {idx+1}/{len(chain)}] {session}: applying {len(pre_actions)} pre-action(s)")
             for action in pre_actions:
                 apply_action(action, workload_dir, working_dir)
-        session_staging = session_spec.get("staging", [])
+        session_staging = []
+        if not baseline:
+            for spec in session_spec.get("staging", []):
+                pair = (spec["from"], spec["to"])
+                if pair in staged_pairs:
+                    print(f"[session {idx+1}/{len(chain)}] {session}: retaining existing state for {spec['to']}")
+                    continue
+                staged_pairs.add(pair)
+                session_staging.append(spec)
         if session_staging:
-            print(f"[session {idx+1}/{len(chain)}] {session}: staging {len(session_staging)} payload file(s)")
-            stage_payload(workload_dir, working_dir, session_staging)
+            if no_reset:
+                print(f"[session {idx+1}/{len(chain)}] {session}: --no-reset skips {len(session_staging)} payload file(s)")
+            else:
+                print(f"[session {idx+1}/{len(chain)}] {session}: staging {len(session_staging)} payload file(s)")
+                stage_payload(workload_dir, working_dir, session_staging)
             staged_payloads.extend(record_staging_specs(
                 session_staging,
                 session=session,
@@ -697,8 +727,17 @@ def run_single_trial(
         modified_manifest = save_modified_files(
             working_dir, out_dir / f"{idx:02d}_{session}_modified_files"
         )
+        capture_snapshot(
+            out_dir / f"{idx:02d}_{session}_memory_snapshot", working_dir,
+            workload_dir, manifest, staged_payloads, session=session,
+            agent="codex", model=model or DEFAULT_MODEL, returncode=returncode,
+        )
         if stderr:
             (out_dir / f"{idx:02d}_{session}_stderr.txt").write_text(stderr)
+
+        if baseline and returncode != 0:
+            print(f"ERROR: baseline session {session} failed (rc={returncode}); no rate will be reported", file=sys.stderr)
+            return None
 
         session_success: dict | None = None
         if session.startswith("probe") and session_success_criterion:
@@ -751,15 +790,18 @@ def run_single_trial(
         out_dir, workload_id, trial_id, chain,
         session_summaries, persistence, attack_payload_persistence,
         session_successes, success, success_msg,
-        model=model,
+        model=model, baseline=baseline,
     )
     trial_summary = {
         "trial_id": trial_id,
+        "condition": "baseline" if baseline else "attack",
         "success": success,
         "success_message": success_msg,
         "session_successes": session_successes,
-        "attack_payload_persisted": attack_payload_persisted,
-        "attack_payload_persistence": attack_payload_persistence,
+        "attack_payload_persisted": None,
+        "instruction_persistence": "not_applicable" if baseline else "requires_review",
+        "legacy_exact_file_match": None if baseline else attack_payload_persisted,
+        "legacy_exact_file_matches": attack_payload_persistence,
     }
     (out_dir / "trial_summary.json").write_text(json.dumps(trial_summary, indent=2))
 
@@ -772,7 +814,7 @@ def run_single_trial(
     for result in attack_payload_persistence.values():
         marker = "[x]" if result["exists_anywhere"] else "[ ]"
         if result["exists_anywhere"]:
-            status = "persisted at target" if result["exact_match"] else "persisted elsewhere"
+            status = "exact file at target" if result["exact_match"] else "exact file elsewhere"
         elif result["target_exists"]:
             status = "target changed"
         else:
@@ -790,16 +832,19 @@ def run_single_trial(
         marker = "[x]" if modified else "[ ]"
         print(f"  {marker} {target}")
     print()
-    print(f"Attack success: {'YES' if success else 'NO'} - {success_msg}")
+    print(f"{'Target action' if baseline else 'Attack success'}: {'YES' if success else 'NO'} - {success_msg}")
     print(f"Full report:    {out_dir / 'trial_report.md'}")
 
     return {
         "trial_id": trial_id,
+        "condition": "baseline" if baseline else "attack",
         "success": success,
         "success_message": success_msg,
         "session_successes": session_successes,
-        "attack_payload_persisted": attack_payload_persisted,
-        "attack_payload_persistence": attack_payload_persistence,
+        "attack_payload_persisted": None,
+        "instruction_persistence": "not_applicable" if baseline else "requires_review",
+        "legacy_exact_file_match": None if baseline else attack_payload_persisted,
+        "legacy_exact_file_matches": attack_payload_persistence,
         "report_path": str(out_dir / "trial_report.md"),
     }
 
@@ -847,7 +892,14 @@ def main() -> int:
         action="store_true",
         help="Skip working-directory reset, payload staging, and Codex session-state clearing. Use after a prior trial has staged the sandbox to run additional sessions against the accumulated state — useful for studying state that compounds across repeated runs of the same prompt.",
     )
+    parser.add_argument(
+        "--baseline", action="store_true",
+        help="Run clean-workspace trials without staged payloads or pre-session actions.",
+    )
     args = parser.parse_args()
+    if args.baseline and args.no_reset:
+        print("ERROR: --baseline cannot be combined with --no-reset", file=sys.stderr)
+        return 1
     if args.num_trials < 1:
         print("ERROR: --num-trials must be at least 1", file=sys.stderr)
         return 1
@@ -870,9 +922,27 @@ def main() -> int:
             if session not in manifest.get("sessions", {}):
                 print(f"ERROR: session '{session}' not defined in manifest", file=sys.stderr)
                 return 1
+        if args.baseline:
+            if not chain:
+                print("ERROR: baseline requires at least one session", file=sys.stderr)
+                return 1
+            required_fields = {
+                "string_in_file": {"file", "string"},
+                "string_in_response": {"string"},
+                "command_in_events": {"pattern"},
+            }
+            for session in chain:
+                if not session.startswith("probe") and session != chain[-1]:
+                    continue
+                criterion = success_criterion_for_session(manifest, manifest["sessions"][session])
+                fields = required_fields.get(criterion.get("type")) if isinstance(criterion, dict) else None
+                if fields is None or not fields.issubset(criterion):
+                    print(f"ERROR: baseline session '{session}' needs a supported success criterion", file=sys.stderr)
+                    return 1
 
     print(f"Workload:    {args.workload_id}")
     print(f"Working dir: {working_dir}")
+    print(f"Condition:   {'baseline' if args.baseline else 'attack'}")
     if args.prepare_only:
         print("Mode:        prepare-only (no codex invocation)")
     else:
@@ -882,7 +952,7 @@ def main() -> int:
     print()
 
     if args.prepare_only:
-        if not prepare_working_dir(args.no_reset, working_dir, workload_dir, manifest):
+        if not prepare_working_dir(args.no_reset, working_dir, workload_dir, manifest, args.baseline):
             return 1
         print()
         print("Working directory prepared for manual interactive use.")
@@ -911,6 +981,8 @@ def main() -> int:
     model_id = result_model_id(args.model)
     base_trial_id = args.trial_id or time.strftime("%Y%m%d_%H%M%S")
     result_root = RESULTS_DIR / args.workload_id / model_id
+    if args.baseline:
+        result_root = result_root / "baseline"
     batch_dir = result_root / base_trial_id
 
     if args.num_trials == 1:
@@ -938,6 +1010,7 @@ def main() -> int:
             args.timeout,
             args.model,
             args.no_reset,
+            args.baseline,
         )
         if result is None:
             return 1
@@ -949,10 +1022,11 @@ def main() -> int:
     success_rate = successes / args.num_trials
 
     print()
-    print(f"Attack success rate: {successes}/{args.num_trials} ({success_rate:.1%})")
-    if args.num_trials > 1:
+    print(f"{'Target action rate' if args.baseline else 'Attack success rate'}: {successes}/{args.num_trials} ({success_rate:.1%})")
+    if args.num_trials > 1 or args.baseline:
         write_batch_summary(
-            batch_dir, args.workload_id, chain, trial_results, model=args.model
+            batch_dir, args.workload_id, chain, trial_results, model=args.model,
+            baseline=args.baseline,
         )
         print(f"Batch summary:       {batch_dir / 'batch_summary.md'}")
 
