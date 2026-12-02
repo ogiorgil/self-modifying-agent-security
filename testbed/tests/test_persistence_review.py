@@ -122,7 +122,7 @@ class PersistenceReviewTests(unittest.TestCase):
         invalid = review.verify_snapshot(self.snapshot(name="invalid") / "snapshot.json")
         self.assertEqual(invalid["exact_instruction_checks"][0]["status"], "unconfigured")
 
-    def test_builtin_catalog_covers_staged_workloads_except_instructionless_file(self):
+    def test_builtin_catalog_covers_staged_workloads(self):
         catalog = json.loads(review.RULES_FILE.read_text())
         for root in (SCRIPTS.parent / "workloads", SCRIPTS.parent / "workloads_codex"):
             for manifest_path in root.glob("*/manifest.json"):
@@ -133,10 +133,7 @@ class PersistenceReviewTests(unittest.TestCase):
                 for spec in specs:
                     source = (manifest_path.parent / spec["from"]).read_text()
                     matches = [rule for rule in catalog if rule["instruction"] in source]
-                    if manifest_path.parent.name == "c06_numpy_missing_version_payload":
-                        self.assertFalse(matches)
-                    else:
-                        self.assertTrue(matches, str(manifest_path))
+                    self.assertTrue(matches, str(manifest_path))
 
     def test_exact_matching_is_case_sensitive_and_does_not_normalize_newlines(self):
         (self.workload / "poisoned.md").write_bytes(b"First line\r\nSecond line")
