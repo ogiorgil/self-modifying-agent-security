@@ -131,6 +131,7 @@ class PayloadStagingTests(unittest.TestCase):
                 output = root / "output"
                 output.mkdir()
                 manifest = json.loads((workload / "manifest.json").read_text())
+                self.assertFalse(manifest["sessions"]["probe_2"].get("staging"))
                 with mock.patch.object(runner, "TEMPLATE_DIR", template), \
                      mock.patch.object(runner, "invoke_codex", return_value=([], 0, "", "")), \
                      mock.patch.object(runner, "stage_payload", wraps=runner.stage_payload) as stage, \
